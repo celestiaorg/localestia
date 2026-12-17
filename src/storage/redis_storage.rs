@@ -31,6 +31,8 @@ pub struct RedisStorage {
     client: redis::Client,
     conn: Mutex<Option<redis::aio::MultiplexedConnection>>,
     current_height: Mutex<u64>,
+    /// Serializes submissions so a height is assembled completely before it is published.
+    submit_lock: Mutex<()>,
 }
 
 impl RedisStorage {
@@ -41,6 +43,7 @@ impl RedisStorage {
             client,
             conn: Mutex::new(None),
             current_height: Mutex::new(0),
+            submit_lock: Mutex::new(()),
         })
     }
 
@@ -55,12 +58,6 @@ impl RedisStorage {
             *conn_guard = Some(conn);
         }
         Ok(())
-    }
-
-    async fn increment_height(&self) -> Result<u64, LocalError> {
-        let mut height_guard = self.current_height.lock().await;
-        *height_guard += 1;
-        Ok(*height_guard)
     }
 
     pub async fn get_current_height(&self) -> Result<u64, LocalError> {
@@ -157,12 +154,23 @@ impl RedisStorage {
 
         info!("Starting to store {} blobs...", blobs.len());
 
-        let height = self.increment_height().await?;
+        // Assemble the next height completely (blobs, EDS, header) before publishing it.
+        // Publishing first let readers see a height whose blobs were still being written, and
+        // the lazily built EDS/header got cached incomplete, with a header time set by
+        // whichever reader came first.
+        let _submit = self.submit_lock.lock().await;
+        let height = self.get_current_height().await? + 1;
         info!("Assigned height: {}", height);
 
         for blob in blobs {
             self.store_blob_at_height(height, blob).await?;
         }
+
+        let eds = self.build_eds_at_height(height).await?;
+        let dah = DataAvailabilityHeader::from_eds(&eds);
+        let header = generate_new(height, tendermint::Time::now(), Some(dah));
+        // store_header raises current_height: this is the publish step.
+        self.store_header(&header).await?;
 
         Ok(height)
     }
@@ -862,6 +870,12 @@ impl RedisStorage {
             return Err(LocalError::HeaderNotFound);
         }
 
+        self.build_eds_at_height(height).await
+    }
+
+    /// Load the cached EDS for `height`, or build and cache it from the stored blobs. Does not
+    /// check that the height is published, so `store_blobs` can build it before publishing.
+    async fn build_eds_at_height(&self, height: u64) -> Result<ExtendedDataSquare, LocalError> {
         // Get a fresh connection
         let mut conn = self
             .client
